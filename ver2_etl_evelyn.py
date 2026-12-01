@@ -12,7 +12,8 @@ Qué hace, en resumen:
 
    RESPALDO: solo si Pr_Saldos_Prestamos_ddmmyyyy de una fecha falla (archivo corrupto, ilegible,
    sin las columnas requeridas o inexistente), se usa Pr_Saldos_Evelyn_ddmmyyyy de ESA misma fecha.
-   En ese archivo CAPITAL_TOTAL = CAPITAL_VIGENTE + CAPITAL_VENCIDO.
+   En ese archivo CAPITAL_TOTAL = CAPITAL_VIGENTE + CAPITAL_VENCIDO y CODIGO_ESTADO_CARTERA va vacía
+   (esa columna no existe en el respaldo).
 
 4. VERIFICA que ambos archivos existan y estén actualizados a la MISMA fecha.
    Si no es así, aborta el proceso con un mensaje de error (no se genera nada).
@@ -108,6 +109,8 @@ RESPALDO_SALDOS = {
     "nombre": "Pr_Saldos_Evelyn",
     "regex": re.compile(r"^Pr_Saldos_Evelyn_(\d{8})\.(xlsx|xlsm|xls)$", re.I),
     "cols_capital": ["CAPITAL_VIGENTE", "CAPITAL_VENCIDO"],
+    # Columnas que el archivo de respaldo NO trae: se agregan vacías para mantener la estructura
+    "cols_vacias": ["CODIGO_ESTADO_CARTERA"],
 }
 
 # Orden final de las columnas del CSV
@@ -214,8 +217,10 @@ def leer_evelyn(ruta: Path) -> pd.DataFrame:
     Cualquier problema de lectura se devuelve como ValueError."""
     cfg = TIPOS["Saldos"]
     cols_capital = RESPALDO_SALDOS["cols_capital"]
-    # Se leen las mismas columnas que en Prestamos, salvo CAPITAL_TOTAL (se calcula) + vigente y vencido
-    pedidas = [c for c in cfg["columnas"] if c != "CAPITAL_TOTAL"] + cols_capital
+    cols_vacias = RESPALDO_SALDOS["cols_vacias"]
+    # Se leen las mismas columnas que en Prestamos, salvo CAPITAL_TOTAL (se calcula) y las columnas que el
+    # respaldo no trae (se agregan vacías), más vigente y vencido
+    pedidas = [c for c in cfg["columnas"] if c != "CAPITAL_TOTAL" and c not in cols_vacias] + cols_capital
     requeridas = {c.upper() for c in pedidas}
     motor = "calamine" if ruta.suffix.lower() == ".xls" else None
     try:
@@ -231,6 +236,8 @@ def leer_evelyn(ruta: Path) -> pd.DataFrame:
     faltan = requeridas - set(df.columns)
     if faltan:
         raise ValueError(f"{ruta.name}: faltan columnas {sorted(faltan)}")
+    for c in cols_vacias:                                   # columnas inexistentes en el respaldo: vacías
+        df[c] = None
     # CAPITAL_TOTAL = CAPITAL_VIGENTE + CAPITAL_VENCIDO
     df["CAPITAL_TOTAL"] = (pd.to_numeric(df[cols_capital[0]], errors="coerce").fillna(0)
                            + pd.to_numeric(df[cols_capital[1]], errors="coerce").fillna(0))
