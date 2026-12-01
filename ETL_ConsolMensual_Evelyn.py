@@ -242,16 +242,16 @@ def leer_evelyn(ruta: Path) -> pd.DataFrame:
         df[c] = None
     # CAPITAL_TOTAL = CAPITAL_VIGENTE + CAPITAL_VENCIDO
     df["CAPITAL_TOTAL"] = (pd.to_numeric(df[cols_capital[0]], errors="coerce").fillna(0)
-                           + pd.to_numeric(df[cols_capital[1]], errors="coerce").fillna(0))
+                           + pd.to_numeric(df[cols_capital[1]], errors="coerce").fillna(0)).round(2)
     return df[cfg["columnas"]].rename(columns=cfg["renombrar"])
 
 
 def a_decimal(serie: pd.Series) -> pd.Series:
     """Convierte a decimal una columna que puede traer valores como texto
-    (quita espacios, símbolo $ y separador de miles ','). Lo que no se pueda convertir
-    queda vacío y se avisa en el log."""
+    (quita espacios, símbolo $ y separador de miles ','), redondeado a 2 decimales.
+    Lo que no se pueda convertir queda vacío y se avisa en el log."""
     if pd.api.types.is_numeric_dtype(serie):
-        return serie.astype("float64")
+        return serie.astype("float64").round(2)
     limpio = (serie.astype("string").str.strip()
               .str.replace(r"[\s$]", "", regex=True)      # espacios y símbolo $
               .str.replace(",", "", regex=False))         # separador de miles
@@ -260,7 +260,7 @@ def a_decimal(serie: pd.Series) -> pd.Series:
     if malos.any():
         logging.warning("CAPITAL_TOTAL: %d valores no numéricos quedaron vacíos (ej.: %s)",
                         int(malos.sum()), ", ".join(map(str, limpio[malos].head(3))))
-    return num.astype("float64")
+    return num.astype("float64").round(2)                  # máximo 2 decimales (evita 208760.62000000002)
 
 
 def total_capital(serie: pd.Series) -> float:
