@@ -208,7 +208,9 @@ def leer(ruta: Path, tipo: str) -> pd.DataFrame:
     if faltan:
         raise ValueError(f"{ruta.name}: faltan columnas {sorted(faltan)}")
     # Deja las columnas en el orden definido y aplica los nombres finales
-    return df[cfg["columnas"]].rename(columns=cfg["renombrar"])
+    df = df[cfg["columnas"]].rename(columns=cfg["renombrar"])
+    df["CAPITAL_TOTAL"] = a_decimal(df["CAPITAL_TOTAL"])    # asegura que el capital sea decimal (no texto)
+    return df
 
 
 def leer_evelyn(ruta: Path) -> pd.DataFrame:
@@ -242,6 +244,23 @@ def leer_evelyn(ruta: Path) -> pd.DataFrame:
     df["CAPITAL_TOTAL"] = (pd.to_numeric(df[cols_capital[0]], errors="coerce").fillna(0)
                            + pd.to_numeric(df[cols_capital[1]], errors="coerce").fillna(0))
     return df[cfg["columnas"]].rename(columns=cfg["renombrar"])
+
+
+def a_decimal(serie: pd.Series) -> pd.Series:
+    """Convierte a decimal una columna que puede traer valores como texto
+    (quita espacios, símbolo $ y separador de miles ','). Lo que no se pueda convertir
+    queda vacío y se avisa en el log."""
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie.astype("float64")
+    limpio = (serie.astype("string").str.strip()
+              .str.replace(r"[\s$]", "", regex=True)      # espacios y símbolo $
+              .str.replace(",", "", regex=False))         # separador de miles
+    num = pd.to_numeric(limpio, errors="coerce")
+    malos = num.isna() & (limpio.fillna("") != "")
+    if malos.any():
+        logging.warning("CAPITAL_TOTAL: %d valores no numéricos quedaron vacíos (ej.: %s)",
+                        int(malos.sum()), ", ".join(map(str, limpio[malos].head(3))))
+    return num.astype("float64")
 
 
 def total_capital(serie: pd.Series) -> float:
