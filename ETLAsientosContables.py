@@ -2,7 +2,7 @@
 =============================
 CONSOLIDA ASIENTOS CONTABLES 
 =============================
-Fecha: 24/11/2026
+Fecha: 25/11/2026
 Version: 1.0
 
 Consolida los siguientes archivos:
@@ -210,6 +210,7 @@ def ejecutar(salida: Path) -> int:
     log = logging.info                                             # atajo para mensajes informativos
 
     # ---- Fecha de referencia
+    #ref = datetime(2026,10,31).date()  #Generar datos para un mes en especifico 
     ref = (datetime.now() - timedelta(days=1)).date()              # datos al día anterior
     log("=== INICIO DEL PROCESO === Fecha de referencia: %s", ref)
 
