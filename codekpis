@@ -1,0 +1,276 @@
+"""
+Mantenimiento de Indicadores P&G Agencias
+Ejecutar:  streamlit run app.py
+"""
+import io
+import re
+from copy import copy
+from pathlib import Path
+
+import openpyxl
+import pandas as pd
+import streamlit as st
+
+HOJA = "Indicadores P&G"
+TABLA = "tblIndicadores"
+ARCHIVO_DEFAULT = Path(__file__).parent / "Indicadores P&G Agencias.xlsx"
+
+COLUMNAS = [
+    "IdIndicador", "Indicador", "Grupo", "Formula", "FlagCalculo", "Observaciones",
+    "Fuente", "Concepto", "Tipo de Indicador", "Unidad de Medida",
+    "Signo Esperado", "Frecuencia", "Interpretación",
+]
+# Columnas con lista desplegable (se alimentan de los valores existentes + opción de agregar)
+CATALOGOS = ["Grupo", "Fuente", "Tipo de Indicador", "Unidad de Medida",
+             "Signo Esperado", "Frecuencia", "Interpretación"]
+
+
+# ---------------------------------------------------------------- datos
+def leer_excel(contenido: bytes) -> pd.DataFrame:
+    df = pd.read_excel(io.BytesIO(contenido), sheet_name=HOJA)
+    df = df.reindex(columns=COLUMNAS)
+    df["IdIndicador"] = df["IdIndicador"].astype("Int64")
+    df["FlagCalculo"] = df["FlagCalculo"].astype("Int64")
+    return df.astype(object).where(df.notna(), None)
+
+
+def exportar_excel(df: pd.DataFrame, original: bytes) -> bytes:
+    """Reescribe la tabla sobre el libro original (conserva formato, hoja Dimensiones, etc.)."""
+    wb = openpyxl.load_workbook(io.BytesIO(original))
+    ws = wb[HOJA]
+    tabla = ws.tables[TABLA]
+
+    # estilos de la primera fila de datos como plantilla
+    estilos = [copy(c._style) for c in ws[2][: len(COLUMNAS)]]
+    ws.delete_rows(2, ws.max_row)
+
+    for i, fila in enumerate(df[COLUMNAS].itertuples(index=False), start=2):
+        for j, v in enumerate(fila, start=1):
+            if v is None or v is pd.NA or (isinstance(v, float) and pd.isna(v)):
+                v = None
+            elif hasattr(v, "item"):          # numpy -> tipo nativo
+                v = v.item()
+            c = ws.cell(row=i, column=j, value=v)
+            c._style = copy(estilos[j - 1])
+
+    ultima = max(len(df) + 1, 2)
+    ref = f"A1:{openpyxl.utils.get_column_letter(len(COLUMNAS))}{ultima}"
+    tabla.ref = ref
+    if tabla.autoFilter:
+        tabla.autoFilter.ref = ref
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def validar_formula(formula: str, df: pd.DataFrame) -> list[str]:
+    """Avisos básicos: paréntesis y nombres de indicadores que no existen."""
+    avisos = []
+    if not formula:
+        return avisos
+    if formula.count("(") != formula.count(")"):
+        avisos.append("Los paréntesis no están balanceados.")
+    nombres = {str(n).strip().lower() for n in df["Indicador"].dropna()}
+    partes = re.split(r"[+\-*/()]", formula)
+    for p in partes:
+        p = p.strip()
+        if not p:
+            continue
+        try:
+            float(p)
+            continue
+        except ValueError:
+            pass
+        if p.lower() not in nombres:
+            avisos.append(f"«{p}» no coincide con ningún indicador existente.")
+    return avisos
+
+
+def opciones(df: pd.DataFrame, col: str) -> list[str]:
+    return sorted({str(v) for v in df[col].dropna()})
+
+
+# ---------------------------------------------------------------- estado
+st.set_page_config(page_title="Indicadores P&G", page_icon="📊", layout="wide")
+
+if "original" not in st.session_state:
+    if ARCHIVO_DEFAULT.exists():
+        st.session_state.original = ARCHIVO_DEFAULT.read_bytes()
+        st.session_state.df = leer_excel(st.session_state.original)
+
+with st.sidebar:
+    st.header("Archivo base")
+    subido = st.file_uploader("Cargar Indicadores P&G Agencias.xlsx", type="xlsx")
+    if subido is not None and st.session_state.get("nombre") != subido.name:
+        st.session_state.original = subido.getvalue()
+        st.session_state.df = leer_excel(st.session_state.original)
+        st.session_state.nombre = subido.name
+        st.rerun()
+
+if "df" not in st.session_state:
+    st.title("📊 Indicadores P&G Agencias")
+    st.info("Carga el archivo Excel en la barra lateral para comenzar.")
+    st.stop()
+
+df: pd.DataFrame = st.session_state.df
+
+# ---------------------------------------------------------------- encabezado + exportar
+c1, c2 = st.columns([3, 1])
+c1.title("📊 Indicadores P&G Agencias")
+c1.caption(f"{len(df)} indicadores · {int((df['FlagCalculo'] == 1).sum())} calculados")
+c2.download_button(
+    "⬇️ Exportar a Excel",
+    data=exportar_excel(df, st.session_state.original),
+    file_name="Indicadores P&G Agencias.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    type="primary",
+    width="stretch",
+)
+
+tab_lista, tab_nuevo = st.tabs(["📋 Indicadores", "➕ Nuevo indicador"])
+
+# ---------------------------------------------------------------- lista / editar / eliminar
+with tab_lista:
+    filtro = st.text_input("Buscar", placeholder="Nombre, grupo o fórmula…")
+    vista = df.copy()
+    if filtro:
+        mask = vista.astype(str).apply(
+            lambda col: col.str.contains(filtro, case=False, na=False)).any(axis=1)
+        vista = vista[mask]
+    vista.insert(0, "Eliminar", False)
+
+    editado = st.data_editor(
+        vista,
+        hide_index=True,
+        width="stretch",
+        height=480,
+        disabled=["IdIndicador"],
+        column_config={
+            "Eliminar": st.column_config.CheckboxColumn(width="small"),
+            "IdIndicador": st.column_config.NumberColumn("Id", width="small"),
+            "FlagCalculo": st.column_config.NumberColumn("Flag", width="small"),
+            "Concepto": st.column_config.TextColumn(width="large"),
+        },
+        key="editor",
+    )
+
+    b1, b2, _ = st.columns([1, 1, 4])
+    if b1.button("💾 Guardar cambios"):
+        base = st.session_state.df.set_index("IdIndicador")
+        cambios = editado.drop(columns="Eliminar").set_index("IdIndicador")
+        cambios = cambios.astype(object).where(cambios.notna(), None)
+        base = base.astype(object)
+        base.loc[cambios.index, cambios.columns] = cambios
+        base = base.reset_index()
+        # FlagCalculo coherente con la fórmula
+        base["FlagCalculo"] = base["Formula"].apply(
+            lambda f: 1 if f and str(f).strip() else None)
+        st.session_state.df = base[COLUMNAS]
+        st.rerun()
+
+    marcados = editado.loc[editado["Eliminar"], "IdIndicador"].tolist()
+    if b2.button(f"🗑️ Eliminar ({len(marcados)})", disabled=not marcados):
+        # avisar si alguna fórmula usa el indicador
+        usados = []
+        for _, r in df[df["IdIndicador"].isin(marcados)].iterrows():
+            nombre = str(r["Indicador"])
+            for f in df["Formula"].dropna():
+                if re.search(rf"(?<![\w]){re.escape(nombre)}(?![\w])", str(f), re.I):
+                    usados.append(nombre)
+                    break
+        st.session_state.df = df[~df["IdIndicador"].isin(marcados)].reset_index(drop=True)
+        if usados:
+            st.session_state.aviso = ("Eliminados. Ojo: estos aparecen en alguna fórmula: "
+                                      + ", ".join(sorted(set(usados))))
+        st.rerun()
+
+    if "aviso" in st.session_state:
+        st.warning(st.session_state.pop("aviso"))
+
+# ---------------------------------------------------------------- nuevo indicador
+with tab_nuevo:
+    st.subheader("Crear indicador")
+    if "exito" in st.session_state:
+        st.success(st.session_state.pop("exito"))
+
+    plantilla = st.selectbox(
+        "Basar en un indicador existente (opcional)",
+        ["— Ninguno —"] + [f"{r.IdIndicador} · {r.Indicador}" for r in df.itertuples()],
+    )
+    base_ind = None
+    if plantilla != "— Ninguno —":
+        base_ind = df[df["IdIndicador"] == int(plantilla.split(" · ")[0])].iloc[0]
+
+    def val(col, defecto=""):
+        if base_ind is not None and base_ind[col] is not None:
+            return str(base_ind[col])
+        return defecto
+
+    def lista(col):
+        return ["— Seleccionar —"] + opciones(df, col) + ["➕ Otro (escribir)"]
+
+    def selector(col, etiqueta=None):
+        ops = lista(col)
+        actual = val(col)
+        idx = ops.index(actual) if actual in ops else 0
+        sel = st.selectbox(etiqueta or col, ops, index=idx, key=f"n_{col}_{plantilla}")
+        if sel == "➕ Otro (escribir)":
+            return st.text_input(f"{col} nuevo", key=f"n_{col}_otro_{plantilla}").strip()
+        return "" if sel == "— Seleccionar —" else sel
+
+    siguiente_id = int(df["IdIndicador"].max()) + 1 if len(df) else 1
+    st.text_input("Id (automático)", value=str(siguiente_id), disabled=True)
+
+    nombre = st.text_input("Indicador *", value="" if base_ind is None else "",
+                           key=f"n_nombre_{plantilla}")
+    colA, colB = st.columns(2)
+    with colA:
+        grupo = selector("Grupo")
+        tipo = selector("Tipo de Indicador")
+        signo = selector("Signo Esperado")
+        interp = selector("Interpretación")
+    with colB:
+        fuente = selector("Fuente")
+        unidad = selector("Unidad de Medida")
+        frecuencia = selector("Frecuencia")
+
+    formula = st.text_input(
+        "Fórmula (déjala vacía si es un indicador base)",
+        value=val("Formula"), key=f"n_formula_{plantilla}",
+        help="Usa nombres de indicadores y + - * / ( ). Ej: Margen Operativo - Costo de Credito",
+    )
+    concepto = st.text_area("Concepto", value=val("Concepto"), key=f"n_concepto_{plantilla}")
+    obs = st.text_input("Observaciones", value="", key=f"n_obs_{plantilla}")
+
+    for a in validar_formula(formula.strip(), df):
+        st.warning(a)
+
+    if st.button("Crear indicador", type="primary"):
+        if not nombre.strip():
+            st.error("El nombre del indicador es obligatorio.")
+        elif ((df["Indicador"].astype(str).str.lower() == nombre.strip().lower())
+              & (df["Fuente"].astype(str) == str(fuente or None))).any():
+            st.error("Ya existe un indicador con ese nombre y la misma fuente.")
+        else:
+            nuevo = {
+                "IdIndicador": siguiente_id,
+                "Indicador": nombre.strip(),
+                "Grupo": grupo or None,
+                "Formula": formula.strip() or None,
+                "FlagCalculo": 1 if formula.strip() else None,
+                "Observaciones": obs.strip() or None,
+                "Fuente": fuente or None,
+                "Concepto": concepto.strip() or None,
+                "Tipo de Indicador": tipo or None,
+                "Unidad de Medida": unidad or None,
+                "Signo Esperado": signo or None,
+                "Frecuencia": frecuencia or None,
+                "Interpretación": interp or None,
+            }
+            st.session_state.df = pd.concat(
+                [df, pd.DataFrame([nuevo])], ignore_index=True).astype(object)
+            st.session_state.df["IdIndicador"] = st.session_state.df["IdIndicador"].astype("Int64")
+            st.session_state.exito = (f"Indicador «{nombre.strip()}» creado con Id {siguiente_id}. "
+                                      "Usa «Exportar a Excel» para descargar el archivo.")
+            st.rerun()
