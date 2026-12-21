@@ -1,0 +1,309 @@
+"""Panel Streamlit para ejecutar los ETL de Asientos Contables y Cartera. Ejecutar: python -m streamlit run APP_AsientosContables.py"""
+import html
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import streamlit as st
+
+BASE = Path(__file__).resolve().parent
+CONFIG_FILE = BASE / "config_etl.json"  # rutas locales: agregar a .gitignore
+AZUL, CELESTE = "#0058CB", "#D9E9FF"
+PIE = "Sacred Valley Capital · Inteligencia de Negocios"
+ETLS = {
+    "Asientos contables": {
+        "title": "Consolidación de asientos contables",
+        "about": "Archivos BDD y BPR consolidados en un Excel",
+        "script": "ETL_Asientos_Contables.py",
+        "stages": ["Localización de archivos", "Validación de archivos BDD y BPR", "Lectura de archivos Excel",
+                   "Consolidación y exportación XLSX", "Validación del resultado"],
+    },
+    "Consolidador de cartera": {
+        "title": "Consolidador de cartera",
+        "about": "Saldos de préstamos y descuentos en archivos CSV",
+        "script": "ETL_ConsolidaMensual_SeparaArchivos.py",
+        "stages": ["Búsqueda de carpetas y archivos", "Verificación de fechas", "Lectura de archivos",
+                   "Consolidación y generación de CSV", "Validación de registros"],
+    },
+}
+
+st.set_page_config(page_title="Centro ETL", page_icon="📊", layout="wide", initial_sidebar_state="expanded")
+
+# Tema institucional sin archivos adicionales (evita el rojo por defecto de Streamlit)
+THEME = {"theme.base": "light", "theme.primaryColor": AZUL, "theme.backgroundColor": "#F2F7FF",
+         "theme.secondaryBackgroundColor": "#FFFFFF", "theme.textColor": "#14233D"}
+if st.get_option("theme.primaryColor") != AZUL:
+    for option, value in THEME.items():
+        st._config.set_option(option, value)
+    st.rerun()
+
+st.markdown(f"""<style>
+[data-testid="stToolbarActions"], [data-testid="stAppDeployButton"], [data-testid="stMainMenu"],
+[data-testid="stDecoration"] {{display:none}}
+[data-testid="stHeader"] {{background:transparent}}
+.block-container {{max-width:1150px; padding-top:2.5rem; padding-bottom:1rem}}
+[data-testid="stSidebar"] {{background:{CELESTE}; border-right:3px solid {AZUL}}}
+.brand {{font-size:1.35rem; font-weight:800; color:{AZUL}; margin-bottom:8px}}
+.head {{background:{AZUL}; border-radius:12px; padding:18px 24px; margin-bottom:8px}}
+.head div {{color:#fff; font-size:1.45rem; font-weight:700}}
+.head span {{color:{CELESTE}; font-size:.9rem}}
+.foot {{margin-top:18px; background:{CELESTE}; border-top:3px solid {AZUL}; border-radius:8px; padding:10px;
+        text-align:center; color:{AZUL}; font-size:.8rem; font-weight:600}}
+.steps {{border:1px solid {CELESTE}; border-radius:10px; background:#fff; color:#1e293b}}
+.step {{display:flex; gap:10px; align-items:center; height:56px; padding:0 14px; border-bottom:1px solid {CELESTE}; font-size:.9rem}}
+.step:last-child {{border-bottom:0}}
+.dot {{width:22px; height:22px; border-radius:50%; display:flex; align-items:center; justify-content:center;
+      font-size:.75rem; font-weight:700; background:{CELESTE}; color:{AZUL}; flex:none}}
+.ok .dot {{background:{AZUL}; color:#fff}}
+.bad .dot {{background:#fee2e2; color:#b91c1c}}
+.run {{font-weight:700; background:#eef5ff}}
+.run .dot {{background:transparent; border:3px solid {CELESTE}; border-top-color:{AZUL}; animation:spin .8s linear infinite}}
+.pending {{color:#64748b}}
+.detail {{margin-left:auto; font-size:.8rem; color:#64748b}}
+.log {{height:282px; overflow:auto; display:flex; flex-direction:column-reverse; background:#0b2345; color:{CELESTE};
+      border-radius:10px; padding:12px 14px; font:12px/1.5 Consolas,monospace}}
+.log div {{white-space:pre-wrap; overflow-wrap:anywhere}}
+@keyframes spin {{to {{transform:rotate(360deg)}}}}
+</style>""", unsafe_allow_html=True)
+
+
+@st.cache_resource
+def run_lock():
+    """Impide ejecuciones simultáneas, incluso desde otra pestaña."""
+    return threading.Lock()
+
+
+def load_config():
+    cfg = {name: {"script": str(BASE / etl["script"]), "origin": "", "output": ""} for name, etl in ETLS.items()}
+    try:
+        saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if "origin" in saved:  # formato de la versión anterior
+            saved = {"Asientos contables": saved}
+        for name in ETLS:
+            cfg[name].update(saved.get(name, {}))
+    except (OSError, ValueError):
+        pass
+    for values in cfg.values():
+        values["fecha"] = date.today() - timedelta(days=1)
+    return cfg
+
+
+def config_script(source, origin, output, ref):
+    """Devuelve una copia con los parámetros configurados; nunca cambia el original."""
+    replacements = [
+        (r"(?m)^RUTA_ORIGEN\s*=\s*[^\n]+$", f"RUTA_ORIGEN = {origin!r}"),
+        (r"(?m)^RUTA_SALIDA\s*=\s*[^\n]+$", f"RUTA_SALIDA = {output!r}"),
+        (r"(?m)^\s*ref\s*=\s*(?:datetime\([^\n]*\)\.date\(\)|\(datetime\.now\(\)\s*-\s*timedelta\(days=1\)\)\.date\(\))[^\n]*$",
+         f"    ref = datetime({ref.year}, {ref.month}, {ref.day}).date()"),
+    ]
+    for pattern, replacement in replacements:
+        source, count = re.subn(pattern, lambda _: replacement, source, count=1)
+        if count != 1:
+            raise ValueError(f"No se encontró una configuración esperada en el script: {pattern}")
+    return source
+
+
+def keep(name):
+    """Guarda el valor aparte: Streamlit puede reiniciar un campo al bloquearlo."""
+    st.session_state.cfg[st.session_state.etl][name] = st.session_state[f"w_{name}"]
+
+
+def change_etl():
+    st.session_state.etl = st.session_state.w_etl
+
+
+def start():
+    """Se ejecuta antes de redibujar: así todo aparece ya bloqueado."""
+    st.session_state.running = True
+    st.session_state.results.pop(st.session_state.etl, None)
+
+
+ss = st.session_state
+ss.setdefault("running", False)
+ss.setdefault("results", {})
+ss.setdefault("etl", next(iter(ETLS)))
+if "cfg" not in ss:
+    ss.cfg = load_config()
+busy = ss.running
+etl, cfg = ETLS[ss.etl], ss.cfg[ss.etl]
+ss.w_etl = ss.etl
+for name, value in cfg.items():
+    ss[f"w_{name}"] = value
+
+with st.sidebar:
+    st.markdown('<div class="brand">Centro ETL</div>', unsafe_allow_html=True)
+    st.radio("Proceso a ejecutar", list(ETLS), key="w_etl", on_change=change_etl, disabled=busy)
+
+st.markdown(f'<div class="head"><div>{etl["title"]}</div><span>{etl["about"]}</span></div>', unsafe_allow_html=True)
+
+col_date, col_button, _ = st.columns([2, 2, 5], vertical_alignment="bottom")
+col_date.date_input("Fecha de corte", key="w_fecha", format="DD/MM/YYYY", on_change=keep, args=("fecha",), disabled=busy)
+col_button.button("Procesando…" if busy else "Iniciar proceso", type="primary", disabled=busy, on_click=start)
+
+with st.expander("Configuración de rutas", expanded=not (cfg["origin"] and cfg["output"])):
+    st.text_input("Script ETL", key="w_script", on_change=keep, args=("script",), disabled=busy)
+    st.text_input("Carpeta de origen", key="w_origin", on_change=keep, args=("origin",), disabled=busy)
+    st.text_input("Carpeta de salida", key="w_output", on_change=keep, args=("output",), disabled=busy)
+
+progress_box = st.empty()
+message_box = st.empty()
+left, right = st.columns([2, 3], gap="medium")
+left.markdown("**Control de avance**")
+steps_box = left.empty()
+right.markdown("**Registro de actividad**")
+log_box = right.empty()
+summary_box = st.empty()
+st.markdown(f'<div class="foot">{PIE}</div>', unsafe_allow_html=True)
+
+
+def paint(state):
+    """Dibuja avance global, pasos, registro y resumen a partir de un solo estado."""
+    stages = etl["stages"]
+    done, active, read = state["completed"], state["active"], state["read"]
+    fraction = read[0] / read[1] if active == 2 and read[1] else 0
+    pct = 100 if done == 5 else int((done + fraction) / 5 * 100)
+    if state["status"] == "ok":
+        text = "Completado · 100%"
+    elif state["status"] == "error":
+        text = f"Detenido en el paso {max(active, 0) + 1} de 5 · {pct}%"
+    elif active >= 0:
+        text = f"Paso {active + 1} de 5 · {stages[active]} · {pct}%"
+    else:
+        text = "Iniciando…" if state["status"] == "run" else "Listo para ejecutar"
+    progress_box.progress(pct, text=text)
+
+    rows = []
+    for i, name in enumerate(stages):
+        css, icon, detail = "pending", i + 1, ""
+        if i < done:
+            css, icon = "ok", "✓"
+        elif state["status"] == "error" and i == max(active, 0):
+            css, icon = "bad", "✕"
+        elif state["status"] == "run" and i == active:
+            css, icon = "run", ""
+            if i == 2 and read[1]:
+                detail = f"{read[0]} de {read[1]}"
+        rows.append(f'<div class="step {css}"><span class="dot">{icon}</span>{name}<span class="detail">{detail}</span></div>')
+    steps_box.markdown(f'<div class="steps">{"".join(rows)}</div>', unsafe_allow_html=True)
+
+    lines = state["lines"][-200:] or ["Esperando inicio del proceso..."]
+    log_box.markdown(f'<div class="log"><div>{html.escape(chr(10).join(lines)).replace(chr(10), "<br>")}</div></div>',
+                     unsafe_allow_html=True)
+    minutes, seconds = divmod(int(state["seconds"]), 60)
+    summary_box.caption(f"Archivos procesados: **{state['files']}** · Registros: **{state['records']}** · "
+                        f"Tiempo: **{minutes:02d}:{seconds:02d}**")
+
+
+def new_state(status="idle"):
+    return {"status": status, "active": -1, "completed": 0, "read": (0, 0), "files": "—",
+            "records": "—", "seconds": 0, "lines": [], "outputs": [], "warning": "", "message": ""}
+
+
+def parse(state, line):
+    state["lines"].append(line)
+    if m := re.search(r"\[([1-5])/5\]", line):
+        state["active"] = state["completed"] = int(m[1]) - 1
+        state["read"] = (0, 0)
+    if m := re.search(r"\((\d+)/(\d+)\) Leyendo", line):
+        state["read"] = (int(m[1]), int(m[2]))
+    if m := re.search(r"Archivos procesados\s*:\s*(\d+)", line):
+        state["files"] = m[1]
+    if m := re.search(r"Total registros en (?:\.xlsx|CSV)\s*:\s*([\d,]+)", line):
+        state["records"] = m[1]
+    if m := re.search(r"XLS generado:\s*(.+\.xlsx)", line, re.I):
+        state["outputs"].append(m[1].strip())
+    if m := re.search(r"Parte \d+/\d+ generada: (\S+\.csv)", line):
+        state["outputs"].append(m[1])
+    if "Fechas excluidas" in line:
+        state["warning"] = "Fechas excluidas" + line.split("Fechas excluidas", 1)[1]
+
+
+def run_etl(state):
+    cfg = ss.cfg[ss.etl]
+    script = Path(cfg["script"]).expanduser()
+    if not cfg["origin"].strip() or not cfg["output"].strip():
+        raise ValueError("Completa las carpetas de origen y salida.")
+    if not script.is_file():
+        raise ValueError(f"No existe el archivo: {script}")
+    if script.resolve() == Path(__file__).resolve():
+        raise ValueError("Selecciona el ETL original, no la interfaz.")
+    patched = config_script(script.read_text(encoding="utf-8-sig"), cfg["origin"], cfg["output"], cfg["fecha"])
+    saved = {name: {k: v[k] for k in ("script", "origin", "output")} for name, v in ss.cfg.items()}
+    CONFIG_FILE.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="etl_asientos_") as folder:
+        temp_script = Path(folder) / script.name
+        temp_script.write_text(patched, encoding="utf-8")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+        proc = subprocess.Popen([sys.executable, "-u", str(temp_script)], cwd=str(script.parent), env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace", bufsize=1)
+        output = queue.Queue()
+
+        def reader():
+            for raw in proc.stdout:
+                output.put(raw.rstrip())
+            output.put(None)
+
+        threading.Thread(target=reader, daemon=True).start()
+        try:
+            while True:
+                try:
+                    line = output.get(timeout=0.5)
+                except queue.Empty:
+                    line = ""
+                else:
+                    if line is None:
+                        break
+                    parse(state, line)
+                state["seconds"] = time.monotonic() - started
+                paint(state)
+            code = proc.wait()
+        finally:
+            if proc.poll() is None:  # la sesión se interrumpió: no dejar el ETL huérfano
+                proc.kill()
+                proc.wait()
+    state["seconds"] = time.monotonic() - started
+    if code != 0:
+        raise ValueError(f"El proceso terminó con error (código {code}). Revisa el registro.")
+
+
+if busy:
+    state = new_state("run")
+    paint(state)
+    lock = run_lock()
+    if not lock.acquire(blocking=False):
+        state.update(status="idle", message="Ya hay un proceso en ejecución en otra pestaña.")
+    else:
+        try:
+            run_etl(state)
+            state.update(status="ok", completed=5)
+        except (OSError, UnicodeError, ValueError) as exc:
+            state.update(status="error", message=str(exc))
+        finally:
+            lock.release()
+            ss.running = False
+    ss.results[ss.etl] = state
+    st.rerun()  # redibuja con los controles desbloqueados
+
+state = ss.results.get(ss.etl) or new_state()
+paint(state)
+if state["status"] == "ok":
+    text = "Proceso finalizado correctamente."
+    if state["outputs"]:
+        text += " Generado: " + ", ".join(f"`{name}`" for name in state["outputs"])
+    if state["warning"]:
+        message_box.warning(f"{text}\n\n**Atención:** {state['warning']}")
+    else:
+        message_box.success(text)
+elif state["message"]:
+    message_box.error(state["message"])
